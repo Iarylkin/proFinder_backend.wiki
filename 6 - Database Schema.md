@@ -1,7 +1,7 @@
 # ProFinder — Database Schema
 
-- **Version:** 1.8
-- **Date:** 2026-10-28
+- **Version:** 1.12
+- **Date:** 2026-11-27
 - **Status:** Stable
 - **Purpose:** Full relational schema — tables, columns, types, constraints, indexes, enums. Every decision here traces back to [4 - Business logic.md](4%20-%20Business%20logic.md) and [5 - State Machines.md](5%20-%20State%20Machines.md); no new business decisions are made in this file, only translated into DDL-shaped tables.
 
@@ -26,7 +26,7 @@ erDiagram
     users ||--o{ refresh_tokens : issues
     users ||--o{ device_tokens : registers
     users ||--o{ orders : creates
-    users ||--o{ responses : submits
+    users ||--o{ bids : submits
     users ||--o{ reviews : "writes / receives"
     users ||--o{ review_replies : writes
     users ||--o{ chats : "customer / professional side"
@@ -43,7 +43,7 @@ erDiagram
     professional_profiles ||--o{ professional_categories : selects
     professional_profiles ||--o{ professional_cities : "works in"
 
-    orders ||--o{ responses : receives
+    orders ||--o{ bids : receives
 
     reviews ||--o{ review_replies : has
 
@@ -65,6 +65,7 @@ Source: [4 - Business logic.md § Authentication & Registration](4%20-%20Busines
 erDiagram
     users ||--o| professional_profiles : "1:1"
     users ||--o| customer_profiles : "1:1"
+    users ||--o{ linked_identities : "signs in via"
     users ||--o{ refresh_tokens : issues
     users ||--o{ device_tokens : registers
     users ||--o{ email_verification_tokens : "verifies via"
@@ -77,19 +78,16 @@ erDiagram
 #### `users`
 ---
 
+`users` holds only what is needed to authenticate and the state of the account. Everything a person edits about themselves (name, phone, bio, avatar) lives in the profile of the role.
+
 | Column | Type | Constraints / Notes |
 |---|---|---|
 | id | uuid | PK |
-| email | citext | UNIQUE (case-insensitive by type), normalized |
-| password_hash | string | nullable — Google-only users |
-| google_id | string | UNIQUE, nullable — strict 1:1 link |
-| role | user_role | nullable — `NULL` only for a Google sign-up that has not chosen a role yet; set once via `POST /auth/role`, then immutable |
+| email | citext | UNIQUE (case-insensitive by type), normalized; **required and verified** for every account, however it signs in |
+| password_hash | string | nullable — accounts that sign in only through a provider |
+| role | user_role | NOT NULL; set when the account is created, then immutable |
 | status | account_status | NOT NULL, DEFAULT `PENDING_VERIFICATION` |
 | moderator_level | moderator_level | nullable — only for `role = MODERATOR` |
-| display_name | string(50) | NOT NULL; **2–50 chars**, letters/digits/marks/spaces/`.` `'` `-`, no URLs |
-| phone | string(20) | nullable; E.164 format |
-| bio | text(2000) | nullable; ≤ 2000 chars |
-| avatar_file_id | uuid | FK → `files.id`, nullable |
 | suspension_end_date | timestamp | nullable |
 | ban_reason | text | nullable |
 | deleted_at | timestamp | nullable — soft delete / PII scrub marker |
@@ -97,12 +95,33 @@ erDiagram
 | created_at | timestamp | |
 | updated_at | timestamp | |
 
+#### `linked_identities`
+---
+
+The ways an account can sign in through a provider (Google first). An account can have one identity per provider.
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| id | uuid | PK |
+| user_id | uuid | FK → `users.id` |
+| provider | string | NOT NULL — `GOOGLE` in MVP |
+| subject | string | NOT NULL — the id of the person at the provider (`sub`) |
+| claims | jsonb | NOT NULL — what the provider reported (name, picture, email, locale…); **no access, refresh or id tokens**; refreshed on every sign-in |
+| created_at | timestamp | |
+| updated_at | timestamp | |
+
+**Constraints:** `UNIQUE (provider, subject)` (one provider identity belongs to one account) and `UNIQUE (user_id, provider)`.
+
 #### `professional_profiles`
 ---
 
 | Column | Type | Constraints / Notes |
 |---|---|---|
 | user_id | uuid | PK, FK → `users.id` |
+| display_name | string(50) | NOT NULL; **2–50 chars**, letters/digits/marks/spaces/`.` `'` `-`, no URLs |
+| phone | string(20) | nullable; E.164 format |
+| bio | text(2000) | nullable; ≤ 2000 chars |
+| avatar_file_id | uuid | FK → `files.id`, nullable |
 | profile_status | profile_status | NOT NULL, DEFAULT `INCOMPLETE` |
 | years_experience | int | nullable; **CHECK (years_experience BETWEEN 0 AND 70)**; no `date_of_birth` field in MVP |
 | hourly_rate | numeric(10,2) | nullable, USD; **CHECK (hourly_rate >= 0 AND hourly_rate <= 100000)** |
@@ -122,6 +141,10 @@ erDiagram
 | Column | Type | Constraints / Notes |
 |---|---|---|
 | user_id | uuid | PK, FK → `users.id` |
+| display_name | string(50) | NOT NULL; **2–50 chars**, letters/digits/marks/spaces/`.` `'` `-`, no URLs |
+| phone | string(20) | nullable; E.164 format |
+| bio | text(2000) | nullable; ≤ 2000 chars |
+| avatar_file_id | uuid | FK → `files.id`, nullable |
 | city | string(100) | nullable; ≤ 100 chars |
 | preferred_category_ids | jsonb | nullable — frontend hint only, no backend logic depends on it |
 | reliability_rating_avg | numeric(3,2) | denormalized, DEFAULT 0 |
@@ -201,8 +224,10 @@ Also used for the Google-only "set a password" flow. At most one active row per 
 
 **Constraints worth calling out:**
 - `professional_categories` / `professional_cities` must have **≥1 row per professional once `profile_status = ACTIVE`** — enforced at the application layer (the "replace, don't clear to zero" rule from [5 - State Machines.md § Professional Profile](5%20-%20State%20Machines.md)).
-- `users.role` is `NULL` only between a first Google login and `POST /auth/role`; once set it is immutable in MVP (app-layer check, not a DB constraint — support-only change per FR-Auth-3). Email registration always sets it. While `role` is `NULL` the account gets a limited `temp_token` and every other endpoint returns `ROLE_SELECTION_REQUIRED`.
-- `users.display_name` stays `NOT NULL`: email registration sends it, a Google sign-up takes it from the Google profile name, cleaned to the format in [13 - Validation Rules.md](13%20-%20Validation%20Rules.md) (fallback: the email local-part).
+- `users.role` is `NOT NULL`: it is chosen before registration (in the registration request, or in the signed `state` of a provider sign-in) and is immutable in MVP (app-layer check, not a DB constraint — support-only change per FR-Auth-3). There is no state of an account without a role.
+- An account has exactly one profile, of the type of its role. The profile is created in the same transaction as the account, and no endpoint creates a profile later. The two profile tables are separate, so the database cannot forbid a user from having a row in both: the rule is kept by the application.
+- `display_name` is `NOT NULL` in both profile tables: registration sends it, a provider sign-up takes it from the provider profile name (kept in `linked_identities.claims`), cleaned to the format in [13 - Validation Rules.md](13%20-%20Validation%20Rules.md) (fallback: the email local-part).
+- Every account needs a verified email: a provider that returns no email, or an unverified one, is rejected. Code treats the person as `users.id`, never as the email, so that the email can become optional later.
 - `users.moderator_level` is null for everyone except `role = MODERATOR`; `SENIOR` is the "Admin" tier decided in [A3](Documentation%20Roadmap.md).
 
 
@@ -214,7 +239,7 @@ Source: [4 - Business logic.md § Order Lifecycle](4%20-%20Business%20logic.md#o
 ```mermaid
 erDiagram
     categories ||--o{ orders : categorizes
-    orders ||--o{ responses : receives
+    orders ||--o{ bids : receives
 ```
 
 #### `categories`
@@ -250,7 +275,7 @@ erDiagram
 | created_at | timestamp | |
 | updated_at | timestamp | |
 
-#### `responses`
+#### `bids`
 ---
 
 | Column | Type | Constraints / Notes |
@@ -265,7 +290,7 @@ erDiagram
 | updated_at | timestamp | |
 
 **Constraints:**
-- `responses`: `UNIQUE (order_id, professional_id)` — one editable response per professional per order ([FR-Responses-1](2%20-%20Requirements.md)).
+- `bids`: `UNIQUE (order_id, professional_id)` — one editable response per professional per order ([FR-Responses-1](2%20-%20Requirements.md)).
 - `categories`: flat list, **no `parent_id`** — see [A4 decision](Documentation%20Roadmap.md).
 - No `latitude`/`longitude`, no `preferred_professional_level` on `orders` — both dropped, see [A5 decision](Documentation%20Roadmap.md).
 
@@ -402,6 +427,26 @@ erDiagram
 - A background job purges **read** `notifications` older than `inapp_retention_days` (default 90); unread rows are kept indefinitely.
 - `notification_preferences` has no row = treated as `enabled = true` (every cell defaults on) — rows only exist for cells a user has actually touched, or the table is pre-seeded per user on signup (implementation choice, not a schema constraint).
 
+#### Recipient projection (`notification_db` only)
+---
+
+Notification Service cannot read `users` or `professional_profiles` (they are in other databases), so it keeps its own copy of what it needs, built from the events `projection.recipient_changed` (Auth) and `projection.professional_matching_changed` (Core) ([9 - Event Catalog.md § D11](9%20-%20Event%20Catalog.md)). These tables have **no foreign keys** to anything and are never written by another service.
+
+`recipients`
+
+| Column | Type | Constraints / Notes |
+|---|---|---|
+| user_id | uuid | PK |
+| email | citext | nullable — `NULL` once the account is deleted |
+| role | user_role | NOT NULL |
+| status | account_status | NOT NULL — Notification sends only to `ACTIVE` |
+| source_version | bigint | NOT NULL — `users.version` of the event; an older event is ignored |
+| updated_at | timestamp | |
+
+`recipient_categories` — `(professional_id uuid, category_id uuid)`, PK on both; `recipient_cities` — `(professional_id uuid, city citext)`, PK on both. A `projection.professional_matching_changed` event replaces all category and city rows of its professional in one transaction, and is ignored if it is older than the version stored for that professional in `recipient_matching_versions(professional_id uuid PK, source_version bigint)`.
+
+**Matching for `order.published`:** professionals with a row in `recipient_categories` for the order's category **and** a row in `recipient_cities` for its city, whose `recipients.status` is `ACTIVE`.
+
 
 ## 6. Moderation & Reports
 ---
@@ -476,7 +521,7 @@ erDiagram
 **Constraints:**
 - `reports`: no unique constraint on `(reporter_id, reported_user_id)` alone — duplicates are allowed, just rate-limited to 1/day (checked at the application layer against `created_at`, see [FR-Reports-12](2%20-%20Requirements.md)).
 - `ban_appeals`: `UNIQUE (report_id)` — one appeal per ban. `reviewer_id` must differ from `reports.moderator_id` (app-layer check).
-- **Suspend/ban precondition:** a report's `decision` can only become `suspended`/`banned` if the `reported_user_id`'s `users.status` is currently `ACTIVE` (not `PENDING_VERIFICATION`) — see the gap closed in [5 - State Machines.md § Account Status](5%20-%20State%20Machines.md).
+- **Suspend/ban precondition:** a report's `decision` can only become `suspended`/`banned` if the `reported_user_id`'s `users.status` is currently `ACTIVE` (not `PENDING_VERIFICATION`) — see the gap closed in [5 - State Machines.md § Account Status](5%20-%20State%20Machines.md). `users` lives in `auth_db`, so Core reads the status from Auth's internal API (service-to-service, not public) and never updates it: Auth applies the status when it consumes `moderation.suspended` / `moderation.banned`.
 - `blocks`: `UNIQUE (blocker_id, blocked_id)`.
 
 
@@ -591,8 +636,8 @@ All enums map 1:1 to the states drawn in [5 - State Machines.md](5%20-%20State%2
 |---|---|---|
 | `orders` | `(status, category_id, city)` | professional browse/search |
 | `orders` | `(customer_id, status)` | customer's own order list |
-| `responses` | `UNIQUE (order_id, professional_id)` | enforce one response per pair |
-| `responses` | `(order_id, created_at)` | paginated response list |
+| `bids` | `UNIQUE (order_id, professional_id)` | enforce one response per pair |
+| `bids` | `(order_id, created_at)` | paginated response list |
 | `reviews` | `UNIQUE (reviewer_id, reviewee_id) WHERE deleted_at IS NULL` | enforce one live review per pair |
 | `reviews` | `(reviewee_id, deleted_at, is_outlier)` | rating recalculation query |
 | `chats` | `UNIQUE (customer_id, professional_id)` | chat keyed by pair |
@@ -608,39 +653,39 @@ All enums map 1:1 to the states drawn in [5 - State Machines.md](5%20-%20State%2
 | `processed_events` | `PK (event_id, consumer)` | idempotency dedup |
 
 
-## Schema Ownership
+## Database Ownership
 ---
 
-One PostgreSQL instance, one schema per service ([3 - System Design.md § PostgreSQL](3%20-%20System%20Design.md)). A service touches only its own schema: no cross-schema `JOIN`, `UPDATE` or foreign key. A column that points to another schema's row (for example `orders.customer_id`) is a plain `uuid` with no FK; integrity is kept by events and by the application.
+One database per service (`core_db`, `auth_db`, `messaging_db`, ...; [3 - System Design.md § PostgreSQL](3%20-%20System%20Design.md)). A service touches only its own database: no cross-database `JOIN`, `UPDATE` or foreign key, and no transaction writes to two databases. A column that points to another database's row (for example `orders.customer_id`) is a plain `uuid` with no FK; integrity is kept by events and by the application.
 
-| Schema | Tables |
+| Database | Tables |
 |---|---|
-| `auth` | `users`, `refresh_tokens`, `email_verification_tokens`, `password_reset_tokens`, `outbox`, `processed_events` |
-| `core` | `professional_profiles`, `customer_profiles`, `professional_categories`, `professional_cities`, `categories`, `orders`, `responses`, `reviews`, `review_replies`, `reports`, `report_evidence`, `ban_appeals`, `blocks`, `files`, `portfolio_photos`, `outbox`, `processed_events` |
-| `messaging` | `chats`, `messages`, `outbox`, `processed_events` |
-| `notification` | `notifications`, `notification_preferences`, `device_tokens`, `processed_events` |
-| `moderation` | the rules and decision log tables (Phase 2) |
+| `auth_db` | `users`, `refresh_tokens`, `email_verification_tokens`, `password_reset_tokens`, `outbox`, `processed_events` |
+| `core_db` | `professional_profiles`, `customer_profiles`, `professional_categories`, `professional_cities`, `categories`, `orders`, `bids`, `reviews`, `review_replies`, `reports`, `report_evidence`, `ban_appeals`, `blocks`, `files`, `portfolio_photos`, `outbox`, `processed_events` |
+| `messaging_db` | `chats`, `messages`, `outbox`, `processed_events` |
+| `notification_db` | `notifications`, `notification_preferences`, `device_tokens`, `recipients`, `recipient_categories`, `recipient_cities`, `processed_events` |
+| `moderation_db` | the rules and decision log tables (Phase 2) |
 
-Each schema has its own `outbox` / `processed_events` where it publishes or consumes events. The `users` columns that are profile data (`display_name`, `phone`, `bio`, `avatar_file_id`) and the `users` / profile split are settled with the account-and-profiles change in roadmap version 1.4.0 ([16 - Refactoring Roadmap.md](16%20-%20Refactoring%20Roadmap.md)). `users.status` changes made by Core (ban, deletion) go through Auth's API or events, not a direct `UPDATE`.
+Each database has its own `outbox` / `processed_events` where it publishes or consumes events. The personal data (`display_name`, `phone`, `bio`, `avatar_file_id`) lives in the profiles, which stay in Core; `users` and `linked_identities` belong to Auth (decided in roadmap version 1.4.0, [16 - Refactoring Roadmap.md](16%20-%20Refactoring%20Roadmap.md)). `users.status` changes made by Core (ban, deletion) go through Auth's API or events, not a direct `UPDATE`.
 
 
 ## Foreign Keys & ON DELETE
 ---
 
-A foreign key exists only between tables of the **same schema** ([Schema Ownership](#schema-ownership)). Every `FK → users.id` (or `files.id`, `categories.id`) in a table of another schema is a **logical reference**: a plain `uuid` column with an index, no database constraint, kept consistent by events.
+A foreign key exists only between tables of the **same database** ([Database Ownership](#database-ownership)). Every `FK → users.id` (or `files.id`, `categories.id`) in a table of another database is a **logical reference**: a plain `uuid` column with an index, no database constraint, kept consistent by events.
 
 Rows are almost never hard-deleted (soft delete, see Cross-Cutting Notes), so the default is `ON DELETE RESTRICT`. `CASCADE` is used only for rows that have no meaning without their parent.
 
 | Child column | Parent | `ON DELETE` | Why |
 |---|---|---|---|
-| `refresh_tokens.user_id`, `email_verification_tokens.user_id`, `password_reset_tokens.user_id` | `users.id` (`auth`) | `CASCADE` | tokens are worthless without the account (PII scrub of a `DELETED` user) |
-| `professional_categories.professional_id`, `professional_cities.professional_id` | `professional_profiles.user_id` (`core`) | `CASCADE` | pure join rows |
+| `refresh_tokens.user_id`, `email_verification_tokens.user_id`, `password_reset_tokens.user_id` | `users.id` (`auth_db`) | `CASCADE` | tokens are worthless without the account (PII scrub of a `DELETED` user) |
+| `professional_categories.professional_id`, `professional_cities.professional_id` | `professional_profiles.user_id` (`core_db`) | `CASCADE` | pure join rows |
 | `professional_categories.category_id` | `categories.id` | `RESTRICT` | category delete is blocked while referenced ([13 - Validation Rules.md](13%20-%20Validation%20Rules.md)) |
-| `orders.category_id`, `responses.order_id`, `review_replies.review_id`, `report_evidence.report_id`, `ban_appeals.report_id`, `portfolio_photos.file_id`, `messages.chat_id` | their parent in the same schema | `RESTRICT` | history must never be orphaned |
+| `orders.category_id`, `bids.order_id`, `review_replies.review_id`, `report_evidence.report_id`, `ban_appeals.report_id`, `portfolio_photos.file_id`, `messages.chat_id` | their parent in the same database | `RESTRICT` | history must never be orphaned |
 
-Everything else that references `users` (`orders.customer_id`, `responses.professional_id`, `reviews.*`, `chats.*`, `messages.sender_id`, `reports.*`, `blocks.*`, `files.owner_id`, `notifications.user_id`, …) is a logical reference across schemas.
+Everything else that references `users` (`orders.customer_id`, `bids.professional_id`, `reviews.*`, `chats.*`, `messages.sender_id`, `reports.*`, `blocks.*`, `files.owner_id`, `notifications.user_id`, …) is a logical reference across databases. Deleting a user is therefore an event (`UserDeleted`): `core` removes the profile and `messaging` the chats after `auth` committed, each in its own transaction.
 
-**`citext`:** `users.email`, `categories.name` and `professional_cities.city` use the PostgreSQL `citext` type. The baseline Flyway migration of each schema that uses it runs `CREATE EXTENSION IF NOT EXISTS citext`.
+**`citext`:** `users.email`, `categories.name` and `professional_cities.city` use the PostgreSQL `citext` type. The baseline Flyway migration of each database that uses it runs `CREATE EXTENSION IF NOT EXISTS citext`.
 
 ## Cross-Cutting Notes
 ---
@@ -656,6 +701,10 @@ Everything else that references `users` (`orders.customer_id`, `responses.profes
 
 | Version | Date | Change |
 |---|---|---|
+| 1.12 | 2026-11-27 | **Recipient projection (decision D11 of [9](9%20-%20Event%20Catalog.md)):** `notification_db` gets `recipients`, `recipient_categories`, `recipient_cities` and `recipient_matching_versions`, built from events, so Notification never reads another service's tables; Core reads `users.status` for a ban from Auth's internal API and never updates it. |
+| 1.11 | 2026-11-27 | **Database per service:** § Schema Ownership became § Database Ownership; one database per service instead of one schema per service (`core_db`, `auth_db`, `messaging_db`, ...), no transaction across databases, the deletion of a user is the event `UserDeleted`. The profile has its own `created_at` (the account lives in `auth_db`). |
+| 1.10 | 2026-11-04 | **Naming:** table `responses` → `bids` (entity `Bid`): the table, the entity and the API paths use one name, and `OrderResponse` is free for the DTO of an order. Columns and constraints are unchanged. |
+| 1.9 | 2026-10-31 | **Account vs profile (decision D-1.5):** `users` keeps only authentication and account state; `display_name`, `phone`, `bio`, `avatar_file_id` move to both profile tables; new table `linked_identities` (several providers per account, raw `claims`) replaces `users.google_id`; `users.role` is `NOT NULL` (no `NULL` state, no `temp_token`); an account has exactly one profile; every account needs a verified email. |
 | 1.8 | 2026-10-28 | **`version`:** type `bigint` instead of `int`, and present on every entity table, because the code declares `id` (UUID) and `version` in one base class (`BaseEntity`) that all entities extend. |
 | 1.7 | 2026-10-28 | **Naming:** table `conversations` → `chats`, `conversation_id` → `chat_id`. |
 | 1.6 | 2026-10-27 | **D-1.4:** `citext` for `users.email`, `categories.name`, `professional_cities.city`; `CHECK`s for `budget_min <= budget_max`, `reviewer_id <> reviewee_id`, `blocker_id <> blocked_id`; partial unique index on live reviews (respects `deleted_at`); new `professional_profiles.last_active_at`; new § Foreign Keys & ON DELETE (FKs only inside a schema, `RESTRICT` by default, `CASCADE` for tokens and join rows); `closed_reason` values `UPPER_SNAKE_CASE`. |

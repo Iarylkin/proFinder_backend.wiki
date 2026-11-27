@@ -1,7 +1,7 @@
 # ProFinder — Refactoring Roadmap
 
-- **Version:** 1.14
-- **Date:** 2026-10-28
+- **Version:** 1.25
+- **Date:** 2026-11-27
 - **Status:** Draft
 - **Purpose:** Step-by-step plan for moving the transitional monolith (`1.0.0`) to the target design in `docs/` (five services, event-driven, Flyway-managed schema), with a version number for every step, the docs fixes each milestone depends on, and the open decisions that block specific versions.
 
@@ -21,7 +21,7 @@
 | Working version | Every tag starts in compose, passes tests and checkstyle, and passes the smoke scenario (sign up → sign in → create order → respond → accept → chat → complete → review) |
 | Unfinished work | Hidden behind feature flags, never left half-done in a tagged build |
 | Major / minor / patch | `2.0.0` marks the architecture change (five services). Features after it are `2.x` minors. Bug fixes are patches |
-| Schema | Flyway from `1.5.0`; every version that changes the schema ships its own migration |
+| Schema | Flyway from `1.13.0`, when the modules and their ID-only relations are stable; before that dev keeps `drop-and-create` and `import.sql` (nothing is deployed). From `1.13.0` every version that changes the schema ships its own migration |
 | Docs tasks | Marked `D-…`. They belong to the milestone that needs them and do not bump the version. "Before code" means the task is closed before the first version of that milestone starts |
 | Tooling tasks | Marked `T-…`. Repository tooling, no version bump |
 
@@ -31,8 +31,8 @@
 | # | Milestone | Versions | Goal |
 |---|---|---|---|
 | M0 | Hotfixes | 1.0.1 – 1.0.4 | Close security holes and runtime bugs before any refactoring |
-| M1 | Foundation | 1.1.0 – 1.7.0 | Cross-cutting changes needed before splitting |
-| M2 | Modular monolith | 1.8.0 – 1.13.0 | Service boundaries inside one process |
+| M1 | Foundation | 1.1.0 – 1.6.0 | Cross-cutting changes needed before splitting |
+| M2 | Modular monolith | 1.7.0 – 1.13.0 | Service boundaries inside one process, then Flyway on the stable schema |
 | M3 | Safety net | 1.14.0 – 1.16.0 | Tests before splitting |
 | M4 | Events & broker | 1.17.0 – 1.20.0 | Outbox, events, RabbitMQ |
 | M5 | Service extraction | 2.0.0-rc.1 – 2.0.0 | Physical split into five services |
@@ -65,35 +65,36 @@ Tag `v1.0.0` on the current state as the rollback base.
 | **T-0.2** | Hooks in `.claude/settings.json`: replace relative paths with absolute ones so they do not break outside the repository root. Fix `CLAUDE.md` (there is no `IN_PROGRESS` status and no `completeOrder()`) |
 | Outside versions | Rotate secrets (DB and MinIO passwords, Mailtrap, `privateKey.pem`) and move them to environment variables. Needs action from the owner |
 
-## M1 — Foundation (1.1.0 – 1.7.0)
+## M1 — Foundation (1.1.0 – 1.6.0)
 ---
 
 | Version / task | What we do |
 |---|---|
-| **D-1.1** (before code) | **Done 2026-10-27:** one PostgreSQL, one schema per service, no cross-schema reads (`docs/3`, `6`, `7`). Decision 7. Still open: rewrite `docs/10` B1, E1, E2 without cross-service SQL |
+| **D-1.1** (before code) | **Done 2026-10-27:** one PostgreSQL, one schema per service, no cross-schema reads (`docs/3`, `6`, `7`). Decision 7. **Done 2026-11-27:** `docs/10` B1, E1 and E2 are rewritten without cross-service SQL (database per service, D-5.2) |
 | **D-1.2** (before code) | **Done 2026-10-27:** `display_name` added to `RegisterRequestDto`; `users.role` nullable until a Google sign-up picks one; `POST /auth/role` takes the limited `temp_token`. Fixed in `docs/6`, `8`, `13` |
-| **D-1.3** | **Done 2026-10-27:** `quote_price`, `city` (`orders.location` renamed), reviews `direction=CUSTOMER\|PROFESSIONAL`, `UPPER_SNAKE_CASE` enum values everywhere, `ORDER_ALREADY_CLOSED` merged into `ORDER_CLOSED`, `ACCOUNT_LOCKED` and `RATE_LIMITED` kept distinct, Jackson instead of JSON-B, all DTOs become records with `toString` overridden where they carry secrets. Mapper impact is checked in 1.6.0 |
+| **D-1.3** | **Done 2026-10-27:** `quote_price`, `city` (`orders.location` renamed), reviews `direction=CUSTOMER\|PROFESSIONAL`, `UPPER_SNAKE_CASE` enum values everywhere, `ORDER_ALREADY_CLOSED` merged into `ORDER_CLOSED`, `ACCOUNT_LOCKED` and `RATE_LIMITED` kept distinct, Jackson instead of JSON-B, all DTOs become records with `toString` overridden where they carry secrets. Mapper impact is checked in 1.5.0 |
 | **D-1.4** | **Done 2026-10-27:** `docs/6` has the `CHECK`s, `citext`, § Foreign Keys & ON DELETE, `professional_profiles.last_active_at` and a partial unique index on live reviews; `docs/14` seeds categories with UUID literals |
+| **D-1.5** | **Done 2026-10-31:** `users` is authentication only (email, password, role, account state); the personal data (name, phone, city, bio, avatar) lives in the profiles; sign-in through providers is a separate table `linked_identities` (several providers, raw claims, never the tokens); the role is chosen **before** the provider redirect (signed `state`), so there is no `temp_token`, `POST /auth/role` or `NULL` role; every account needs a verified email, a provider without one is rejected; one account per email and per identity, one profile per account; profiles have per-role endpoints (`/customers/me`, `/professionals/me`). Fixed in `docs/4`, `6`, `7`, `8`, `10`, `11`, `12`, `13` |
 | **1.1.0** | **Naming, one step:** `Client → Customer` and `Specialist → Professional` everywhere in the code: entities, repositories, services, resources, mappers, DTOs (JSON fields too), search classes and index (`professionals`), tests. Roles `CUSTOMER` / `PROFESSIONAL` in the JWT and `@RolesAllowed`, order status `CUSTOMER_PENDING`. Tables `customer` / `professional` and their `*_id` columns. Paths `/v1/customers` and `/v1/professionals`. No aliases and no data migration: nothing is deployed yet (the tables are renamed again in 1.4.0) |
 | **1.2.0** | New paths, no aliases (nothing is deployed): `POST /auth/register`, `/auth/login`; `PATCH /orders/{id}` (partial update; `status: CANCELLED` replaces `:cancel`); `/orders/{id}/responses`, `GET /responses/{id}` and `PATCH /responses/{id}` with `APPROVED` (replaces `/confirm`); `GET /categories`; `GET /chats/me` (the current user's chats); `GET` and `PATCH /users/me/profile`; `GET /search/professionals`. State changes are `PATCH`es of the resource, not verb sub-resources (`/auth/*` is the exception). The role-dependent `GET /orders` is not part of this version, see 2.6.0 |
-| **1.3.0** | **UUID v4** from the built-in `GenerationType.UUID` (decided 2026-10-28, see decision 3) and `version` for optimistic locking, both in one `BaseEntity` that every entity extends. A failed lock returns `409` (`ConcurrentUpdateExceptionMapper`, folded into `ApiExceptionMapper` in 1.6.0). WebSocket path parameters cannot be `UUID`, so `ChatSocket` parses the chat id from text. *Decision 3* |
-| **1.4.0** | `User` → account + `customer_profiles` and `professional_profiles`; `citext`, `CHECK`, "Key Indexes" for these tables; drop `JOINED` inheritance. **Unify the profile code here:** `GET`/`PATCH /users/me/profile` serve two entities, so `ProfileResource` now picks the service and the mapper by role. Replace that with one `ProfileDto` family, a MapStruct mapper with `@SubclassMapping`, and a `ProfileService` that takes a neutral `ProfileChanges` and applies the rule "description and categories are for professionals only", so the resource has no role switch |
-| **1.5.0** | **Flyway:** baseline `V1` taken from the model after 1.4.0; folders `db/migration/{core,auth,messaging,notification,moderation}/`, one history table and one schema per module; `validate`. Dev data lives in `db/dev`, not `import.sql` |
-| **1.6.0** | `ApiExceptionMapper`, one error format, Error Catalog, DTO validation per `docs/13` (except trimming passwords and tokens), pagination clamp, Spotless in CI. **`PATCH` carries `version`** (the DTOs expose it and the request is rejected with `CONFLICT` when it differs, see `docs/8` and `docs/13`); until then only concurrent transactions on the server are protected. **Serialization moves from JSON-B (`quarkus-rest-jsonb`, `@JsonbTransient`) to Jackson (`quarkus-rest-jackson`); DTOs move from Lombok `@Data` to `record`s** (immutable); records with secrets (passwords, codes, tokens) override `toString` or use a masked `Secret` type, `@ToString.Exclude` from 1.0.1 is dropped with `@Data`. Check MapStruct mappers (`@MappingTarget`), `@Builder` and annotations on getters first |
-| **1.7.0** | Health (`/ready` checks PostgreSQL, Redis, MinIO, ES), Redis 7, profile cleanup, Mailpit in dev compose, `SETUP.md` and `CONFIGURATION.md` |
+| **1.3.0** | **UUID v4** from the built-in `GenerationType.UUID` (decided 2026-10-28, see decision 3) and `version` for optimistic locking, both in one `BaseEntity` that every entity extends. A failed lock returns `409` (`ConcurrentUpdateExceptionMapper`, folded into `ApiExceptionMapper` in 1.5.0). WebSocket path parameters cannot be `UUID`, so `ChatSocket` parses the chat id from text. *Decision 3* |
+| **1.4.0** | `User` → account (authentication only: email, password, role) + `customer_profiles` and `professional_profiles`, which hold the personal data (name, phone, city, avatar) and the data of the role (decision D-1.5); the profile is created with the account and `Profile` uses `TABLE_PER_CLASS` (two tables, one polymorphic lookup by user id); `PATCH /customers/me` and `PATCH /professionals/me` replace `/users/me/profile`, so there is no role switch in the resource; drop `JOINED` inheritance. The `CHECK`s and "Key Indexes" that `docs/6` lists for the profile tables belong to fields that do not exist yet (`years_experience`, `hourly_rate`), so they arrive with those fields in 2.5.0 |
+| **1.5.0** | `ApiExceptionMapper`, one error format, Error Catalog, DTO validation per `docs/13` (except trimming passwords and tokens), pagination clamp, Spotless in CI. **`PATCH` carries `version`** (the DTOs expose it and the request is rejected with `CONFLICT` when it differs, see `docs/8` and `docs/13`); until then only concurrent transactions on the server are protected. **Serialization moves from JSON-B (`quarkus-rest-jsonb`, `@JsonbTransient`) to Jackson (`quarkus-rest-jackson`); DTOs move from Lombok `@Data` to `record`s** (immutable); records with secrets (passwords, codes, tokens) override `toString` or use a masked `Secret` type, `@ToString.Exclude` from 1.0.1 is dropped with `@Data`. Check MapStruct mappers (`@MappingTarget`), `@Builder` and annotations on getters first **Naming:** DTOs are named by direction, `*Request` and `*Response`, with no `*Dto`; the response of a professional to an order is the entity `Bid` (table `bids`, `/orders/{id}/bids`, `/bids/{id}`), which frees `OrderResponse` for the DTO of an order. |
+| **1.6.0** | Health (`/ready` checks PostgreSQL, Redis, MinIO, ES), Redis 7, profile cleanup, Mailpit in dev compose, `SETUP.md` and `CONFIGURATION.md` |
 
-## M2 — Modular monolith (1.8.0 – 1.13.0)
+## M2 — Modular monolith (1.7.0 – 1.13.0)
 ---
 
 | Version / task | What we do |
 |---|---|
 | **D-2.1** (before code) | `docs/3`: separate the roles. Reports, appeals and blocks live in Core; the Moderation Service only serves `check-text` and `check-url`. Decisions 2 and 8. Remove "Get chat history for order" |
-| **1.8.0** | Packages `fit.biejk.{core,auth,messaging,notification,moderation}`; move classes only |
-| **1.9.0** | Auth boundary: `AuthService`, `TokenService`, `CryptoUtils`, `CurrentUser` interface |
-| **1.10.0** | Messaging boundary: `Chat`, `ChatMessage`, `ChatSocket`, `MessagingApi` |
-| **1.11.0** | Notification boundary: `MailService` behind `NotificationApi` |
-| **1.12.0** | Moderation: `check-text` and `check-url` interface with word lists (internal, no public path). `Report` and `Block` skeleton in Core |
-| **1.13.0** | Cross-module relations replaced with IDs. ArchUnit tests forbid extra dependencies |
+| **1.7.0** | **Done 2026-11-06.** Packages `io.github.strogolsky.profinder.{core,auth,messaging,notification,moderation,common}`, each with the layer sub-packages (`entity`, `service`, ...); move classes only. The base package `fit.biejk` is renamed to `io.github.strogolsky.profinder` (Maven `groupId` `io.github.strogolsky`, `artifactId` stays `pro-finder`). `common` holds what belongs to no module (base entities, `VersionCheck`, the error format, validation, `PageRequest`) and becomes `contracts` in 2.0.0-rc.1. `UserResource` stays whole in `auth`; the module `moderation` is an empty package until 1.11.0. |
+| **1.8.0** | Auth boundary: `AuthService`, `TokenService`, `CryptoUtils`, the interface for the current user. **Started 2026-11-08:** the interface is `UserContext` (`id()`, `is(userId)`) in `common.security`, implemented by `JwtUserContext` from the verified token; `AuthService` no longer gives out the current user. The role is not part of it (nothing used `getCurrentUserRole()`; roles are checked with `@RolesAllowed`). **Done 2026-11-27.** The narrow interface over `UserService` for `core` and `messaging` is dropped as overengineering: the modules still call `UserService` directly until 1.12.0 |
+| **1.9.0** | **Done 2026-11-27.** Messaging boundary: `User` no longer holds the lists `initiatedChats` and `receivedChats` (the only reference from another module into `messaging`); deleting a user removes their chats and messages when `messaging` handles the event `UserDeleted` (see 1.12.0). `MessagingApi` is dropped: no other module calls `messaging`; it is added if one ever does |
+| **1.10.0** | Notification boundary: `MailService` behind `NotificationApi` |
+| **1.11.0** | Moderation: `check-text` and `check-url` interface with word lists (internal, no public path). `Report` and `Block` skeleton in Core |
+| **1.12.0** | Cross-module relations replaced with IDs (JPA relations and database foreign keys across modules go away). ArchUnit tests forbid extra dependencies **Done early, 2026-11-27, together with a database per module (1.22):** `Profile.user`, `Chat.user1`, `Chat.user2` and `ChatMessage.sender` are plain `UUID` columns; the deletion of a user is the event `UserDeleted` (`common.event`), handled after the commit by `core` (the profile) and `messaging` (the chats). `User` has no `profile` and `core` keeps its own `createAt`; the email in `/customers/me` is read from `auth`. ArchUnit tests are still open |
+| **1.13.0** | **Flyway**, introduced on the stable schema: baseline `V1` taken from the model after 1.12.0, which also creates the `citext` extension and makes `users.email` a `citext` column; folders `db/migration/{core,auth,messaging,notification,moderation}/`, one history table per database, one database per module (`core_db`, `auth_db`, `messaging_db`); `validate`. Dev data lives in `db/dev`, not `import.sql`. If a deployment with data worth keeping comes earlier, Flyway moves up to that point |
 
 ## M3 — Safety net (1.14.0 – 1.16.0)
 ---
@@ -123,12 +124,12 @@ Tag `v1.0.0` on the current state as the rollback base.
 | Version / task | What we do |
 |---|---|
 | **D-5.1** (before code) | Denylist owner (Auth or Core), decision 6. Recommendation: Core publishes `moderation.banned`, Auth consumes it and sets the denylist |
-| **D-5.2** (before code) | How Notification gets the recipient's email and the recipients of `order.published` (decision 9; a projection built from events needs new events in `docs/9`) |
+| **D-5.2** (before code) | **Done 2026-11-27: a projection built from events** (decision D11 of `docs/9`, tables in `docs/6`, diagrams in `docs/10`). How Notification gets the recipient's email and the recipients of `order.published` (decision 9; a projection built from events needs new events in `docs/9`) |
 | **D-5.3** | Deployment: VPS + Compose or Kubernetes (decision 10); make `docs/3` and `15` agree. Scaling: change NFR-Scale-1/2 in `docs/2` to one instance at launch |
-| **D-5.4** | `docs/15`: update workflow names, paths, the `fit.biejk` package, Mailpit, commit format; wiki sync (currently one-way, action pinned to `@main`) |
+| **D-5.4** | `docs/15`: update workflow names, paths, the `io.github.strogolsky.profinder` package, Mailpit, commit format; wiki sync (currently one-way, action pinned to `@main`) |
 | **D-5.5** | Availability and latency targets: one set of values in `docs/2` (uptime, search under 2 s vs under 500 ms, cache TTL) |
 | **rc.1** | Multi-module Maven, `contracts` (events, DTOs, errors). Monorepo layout `services/<name>` |
-| **rc.2** | Notification: own schema, `MailService`, recipient projection |
+| **rc.2** | Notification: own database, `MailService`, recipient projection |
 | **rc.3** | Auth: JWKS endpoint, private key only here, own outbox and poller, `JwtValidationFilter` and denylist check in the other services, JWKS cache |
 | **rc.4** | Messaging: own outbox and poller, Redis Pub/Sub instead of a static map, local blocks table fed by `user.blocked` events |
 | **rc.5** | Moderation Service: `POST /moderation/check-text` and `/check-url` (under 200 ms), internal access only |
@@ -145,7 +146,7 @@ Tag `v1.0.0` on the current state as the rollback base.
 | **D-6.2** | Contact with support for banned and suspended users: a channel and an endpoint, or an explicit "out of MVP" (decision 11); response shape of `GET /users/me/profile` for `MODERATOR` |
 | **2.1.0** | Registration with email verification (24 h link, resend 1/60 s and at most 5/h), email normalization, disposable-domain blocklist, password policy, account statuses, one status gate on every request |
 | **2.2.0** | Access 15 min + refresh 7 days with rotation and reuse detection, 30-day cap, denylist, lockout 5/15, logout and logout-all, role chosen once, password reset by a 15-minute link, email and password change with session revocation |
-| **2.3.0** | Google OAuth 1:1, unlink (only when a password is set), set password, `ROLE_SELECTION_REQUIRED` and `temp_token` |
+| **2.3.0** | Sign-in through providers, Google first (D-1.5): `linked_identities` with several providers per account and raw claims in `jsonb`, `GET /auth/{provider}/login\|link\|callback`, `DELETE /auth/identities/{provider}`, the role chosen before the redirect (signed `state`), only providers with a verified email, the provider name and avatar become the defaults of the new profile, set password. Replaces `ROLE_SELECTION_REQUIRED` and `temp_token` |
 
 ## M7 — Core domain (2.4.0 – 2.8.0)
 ---
@@ -254,7 +255,7 @@ Tag `v1.0.0` on the current state as the rollback base.
 | 7 | ~~Shared database or schema per service~~ **Decided 2026-10-27:** one PostgreSQL, one schema per service, no reads across schemas | D-1.1 |
 | 8 | Reports and appeals in Core (as `docs/` say) | D-2.1 |
 | 6 | Who owns the denylist: Core or Auth | D-5.1 |
-| 9 | How Notification gets email and recipients (recommended: projection built from events) | D-5.2 |
+| 9 | ~~How Notification gets email and recipients~~ **Decided 2026-11-27:** a projection built from events (`projection.recipient_changed`, `projection.professional_matching_changed`) | D-5.2 |
 | 10 | Deployment: VPS + Compose or Kubernetes | D-5.3 |
 | 1 | Accepting a professional: change the code to match `docs/`, or change `docs/` to match the code | 2.6.0 |
 | 4 | Chat attachments | D-9.1 |
@@ -267,10 +268,10 @@ Tag `v1.0.0` on the current state as the rollback base.
 
 | Risk | Mitigation |
 |---|---|
-| Splitting on the old data model is painful | UUID and the `User` split come before the split (1.3.0–1.4.0); cross-module relations become IDs in 1.13.0 |
+| Splitting on the old data model is painful | UUID and the `User` split come before the split (1.3.0–1.4.0); cross-module relations become IDs in 1.12.0 |
 | No test net during the split | M3 is entirely about the net and runs before M4 and M5 |
 | Features are slower to build in a distributed system | One compose file, cross-service E2E in rc.7, a shared `contracts` module |
-| Schemas keep changing in `2.x` | Flyway from 1.5.0, one migration per version, per-service folders ready for extraction |
+| Schemas keep changing in `2.x` | Flyway from 1.13.0 on the stable schema, one migration per version, per-service folders ready for extraction |
 | No user-facing features before `2.0.0` | M0 closes the critical holes; M1–M5 change shape only |
 | Duplicated background jobs if replicas are added later | `SKIP LOCKED` in the outbox (1.17.0), Redis Pub/Sub for WS (rc.4) |
 
@@ -279,6 +280,17 @@ Tag `v1.0.0` on the current state as the rollback base.
 
 | Version | Date | Change |
 |---|---|---|
+| 1.25 | 2026-11-27 | **D-5.2 done:** Notification Service builds a recipient projection from events (`docs/9` 1.9, D11); `docs/6` 1.12 has the tables; `docs/10` 1.6 rewrites B1, E1 and E2 (Core no longer updates `users`: Auth applies `users.status` from `moderation.*` and `account.deletion_requested`, and owns the grace-window job). `docs/3` 1.7. Open follow-ups: the internal API of Auth (`GET /internal/users/{id}`) is not in `docs/8`, and the other diagrams of `docs/10` still use one generic `PG`. |
+| 1.24 | 2026-11-27 | **docs/10 checked after the database split:** B1 (Notification selects professionals from the tables of Core), E1 and E2 still show cross-service SQL; the rewrite depends on D-5.2 (the recipient projection) and is not done. Nothing else in `docs/` still says schema per service. |
+| 1.23 | 2026-11-27 | **Prod: a PostgreSQL server per module.** `docker-compose.prod.yml` runs `db-core`, `db-auth` and `db-messaging` (own volume, no published port) instead of one server; the prod JDBC URLs point at them. Dev keeps one server with three databases. The prod volume `db_data` is not migrated: its data must be copied into the three new databases by hand. |
+| 1.22 | 2026-11-27 | **A database per module:** `core_db`, `auth_db` and `messaging_db` on one PostgreSQL server, one Quarkus datasource and persistence unit each (`application.properties`; `docker/postgres/init-databases.sql` creates the databases); `import.sql` is split into `import-core.sql` and `import-auth.sql`. No transaction writes to two databases: `register` saves the user and then the profile in separate transactions and deletes the user if the profile fails; the observers of `UserDeleted` run after the commit, each in its own transaction (so a failure there leaves the data of a deleted user until it is removed again; the outbox of `docs/9` is the real fix). `docs/3` and `docs/6` still say one schema per service. |
+| 1.21 | 2026-11-27 | **1.8.0 done, 1.9.0 done:** the narrow `UserService` interface and `MessagingApi` are dropped as overengineering (no caller needs them); the chat lists of `User` are removed. |
+| 1.20 | 2026-11-08 | **1.8.0 started:** `CurrentUser` is named `UserContext`; the role is left out because nothing used it. |
+| 1.19 | 2026-11-06 | **1.7.0 done:** classes moved into the modules `core`, `auth`, `messaging`, `notification`, `moderation` and the new `common`; the base package `fit.biejk` is renamed to `io.github.strogolsky.profinder`. `common` is not in the first plan: shared classes belong to no module and become `contracts` in 2.0.0-rc.1. |
+| 1.18 | 2026-11-04 | 1.5.0 gets the naming: DTOs are `*Request` / `*Response` (no `*Dto`) and a professional's response to an order is a `Bid` (table `bids`, paths `/bids`), so `OrderResponse` is free for the DTO of an order and every name shows its direction. |
+| 1.17 | 2026-11-03 | Flyway moves from 1.5.0 to 1.13.0: there are no modules yet and the schema still changes (1.12.0 replaces cross-module relations with IDs), so a baseline taken now would be rewritten at once and per-module schemas are not possible before the modules exist. 1.5.0 – 1.12.0 are the old 1.6.0 – 1.13.0 shifted down by one; M3 and later keep their numbers. M1 = 1.1.0 – 1.6.0, M2 = 1.7.0 – 1.13.0. `citext` goes with Flyway to 1.13.0. |
+| 1.16 | 2026-11-02 | `citext` for `users.email` moves from 1.4.0 to 1.5.0: the extension belongs in the first Flyway migration, not in a database container init script. The `CHECK`s and indexes of the profile tables move to 2.5.0 with their fields. |
+| 1.15 | 2026-10-31 | Decision D-1.5 recorded: `users` is authentication only, personal data moves to the profiles, `linked_identities` for several providers, role chosen before the provider redirect, verified email required, one account and one profile per person. Rows 1.4.0 and 2.3.0 rewritten. |
 | 1.14 | 2026-10-28 | Decision 3 closed: ids are UUID v4 from the built-in `GenerationType.UUID`, not v7. 1.3.0 describes the shared `BaseEntity` (UUID `id` + `version`), the `409` for a failed lock and the WebSocket path parameter. 1.6.0 gets the client-sent `version` in `PATCH`, which the code does not do yet. |
 | 1.13 | 2026-10-28 | Chat wording in the rows follows the *chat* naming (`GET /chats/me`). |
 | 1.12 | 2026-10-28 | Removed the remaining mentions of deprecated API aliases (D-5.4 and the 2.0.0 row); the Elasticsearch `*_write` aliases in 2.16.0 are unrelated and stay. |

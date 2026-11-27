@@ -1,7 +1,7 @@
 # ProFinder — Sequence Diagrams
 
-- **Version:** 1.3
-- **Date:** 2026-10-28
+- **Version:** 1.6
+- **Date:** 2026-11-27
 - **Status:** Stable
 - **Purpose:** Mermaid `sequenceDiagram` for every cross-service flow that isn't obvious from a single endpoint — the choreography between Client, the 5 services, and the infrastructure (PostgreSQL, Redis, Elasticsearch, MinIO, RabbitMQ, FCM, SMTP, Google). [Documentation Roadmap.md](Documentation%20Roadmap.md) Block C "Sequence" row.
 
@@ -9,6 +9,7 @@
 
 **Conventions**
 - `LB` = Nginx load balancer / gateway. Omitted from diagrams where it only proxies.
+- `PG` = the PostgreSQL database of the service the arrow starts from (a database per service; B1, E1 and E2 name them `core_db`, `auth_db` and `notification_db` because they cross services). No arrow ever reaches the database of another service.
 - `MQ` = RabbitMQ (`profinder.events` topic exchange). Every publish shown is really an **outbox write** in the same DB transaction; the poller (`~1 s`) does the actual `basic.publish`. Diagrams collapse that to one arrow labelled *(via outbox)* unless the timing matters.
 - Solid arrow `->>` = request / send. Dashed `-->>` = response / async delivery.
 - Error branches use `alt`. Only the interesting failure paths are drawn.
@@ -135,7 +136,7 @@ sequenceDiagram
                 Core-->>U: 403 FORBIDDEN
             else authorized
                 Core->>PG: SELECT ... (the actual work)
-                Core-->>U: 200 OrderDto
+                Core-->>U: 200 OrderResponse
             end
         end
     end
@@ -183,7 +184,7 @@ sequenceDiagram
 - Reuse of a rotated token nukes the **whole family** and denylists the user — both the thief and the victim are logged out, victim re-authenticates.
 
 
-### A5. Google OAuth — first login + role selection
+### A5. Provider sign-in (Google) — sign-up, sign-in and linking
 ---
 
 ```mermaid
@@ -192,39 +193,44 @@ sequenceDiagram
     actor U as Client
     participant G as Google
     participant Auth as Auth Service
+    participant Core as Core API
     participant PG as PostgreSQL
 
-    U->>G: (redirect) consent screen, minimal scopes
+    U->>Auth: GET /auth/google/login?role=PROFESSIONAL
+    Auth-->>U: 302 to Google (signed state carries the role)
+    U->>G: consent screen, minimal scopes
     G-->>U: redirect back with ?code&state
     U->>Auth: GET /auth/google/callback?code=&state=
     Auth->>G: exchange code -> id_token (OIDC library)
     Auth->>G: (library) validate id_token signature + claims
-    Auth->>PG: SELECT users WHERE google_id = ?
-    alt google_id known
-        Auth->>Auth: issue access + refresh tokens
-        Auth-->>U: 200 LoginResponseDto
-    else first time — check email match
-        alt existing local account with same verified email
-            Auth->>PG: link google_id to that account (strict 1:1)
+    Auth->>PG: SELECT linked_identities WHERE provider = GOOGLE AND subject = ?
+    alt identity known
+        Auth->>PG: refresh claims
+        Auth-->>U: 200 LoginResponse
+    else new identity
+        alt email missing or not verified by the provider
+            Auth-->>U: 400 PROVIDER_EMAIL_REQUIRED
+        else existing account with the same verified email
+            Auth->>PG: INSERT linked_identities (user_id = that account)
+            Auth-->>U: 200 LoginResponse
+        else no account and no role in state
+            Auth-->>U: 404 ACCOUNT_NOT_FOUND (client sends the user to sign-up)
         else brand new
-            Auth->>PG: INSERT users (status=ACTIVE, email pre-verified by Google, role=NULL)
-        end
-        alt role not set
-            Auth-->>U: 200 {role_selection_required: true, temp_token}
-            U->>Auth: POST /auth/role {role} (Bearer temp_token)
-            Auth->>PG: UPDATE users SET role=? (ROLE_IMMUTABLE if already set)
-            Auth-->>U: 200 -> then client calls login/refresh for full tokens
-        else role present
-            Auth->>Auth: issue access + refresh tokens
-            Auth-->>U: 200 LoginResponseDto
+            Auth->>PG: INSERT users (role from state, status=ACTIVE, email pre-verified, no password)
+            Auth->>PG: INSERT linked_identities (claims)
+            Auth->>Core: account-created event (role, display name and picture URL from the claims)
+            Core->>PG: INSERT the profile of that role (avatar fetched through the avatar pipeline, best effort)
+            Auth-->>U: 200 LoginResponse
         end
     end
 ```
 
 **Notes**
-- Google accounts arrive **email pre-verified** — no `PENDING_VERIFICATION` step.
-- Strict 1:1: a Google identity links to exactly one ProFinder account (`GOOGLE_ACCOUNT_ALREADY_LINKED` otherwise).
-- Unlink requires a password already set, else the "set password" flow first (A6 variant) — prevents self-lockout.
+- The role is chosen **before** the redirect and travels in the signed `state`, so no account ever exists without a role or a profile: there is no `temp_token` step.
+- Google accounts arrive **email pre-verified** — no `PENDING_VERIFICATION` step. A provider that does not return a verified email is rejected.
+- Strict: one provider identity links to exactly one ProFinder account (`IDENTITY_ALREADY_LINKED` otherwise); an account has at most one identity per provider.
+- In the monolith the profile is created in the same transaction as the account.
+- Linking a second provider to a signed-in account uses `GET /auth/{provider}/link` and the same callback. Unlinking (`DELETE /auth/identities/{provider}`) needs another way to sign in left (`LAST_LOGIN_METHOD` otherwise) — prevents self-lockout.
 
 
 ### A6. Password reset
@@ -282,11 +288,12 @@ sequenceDiagram
     autonumber
     actor C as Customer
     participant Core as Core API
-    participant PG as PostgreSQL
+    participant PG as core_db
     participant MQ as RabbitMQ
     participant Idx as Core API · SearchIndexConsumer
     participant ES as Elasticsearch
     participant Notif as Notification Service
+    participant NPG as notification_db
     participant FCM
     participant SMTP
 
@@ -300,7 +307,7 @@ sequenceDiagram
         Core->>PG: INSERT outbox (order.published)
         Core->>PG: INSERT outbox (search.order_reindex, reason=published)
         Core->>PG: COMMIT
-        Core-->>C: 200 OrderDto (status ACTIVE)
+        Core-->>C: 200 OrderResponse (status ACTIVE)
     end
 
     Note over Core,MQ: outbox poller
@@ -312,22 +319,21 @@ sequenceDiagram
     Idx->>ES: upsert order document (guard: version)
 
     MQ->>Notif: orders.notifications queue
-    Notif->>PG: INSERT processed_events (event_id, "notification")
-    Notif->>PG: SELECT professionals WHERE category matches AND city matches AND profile ACTIVE
+    Notif->>NPG: INSERT processed_events (event_id, "notification")
+    Notif->>NPG: SELECT recipients JOIN recipient_categories, recipient_cities WHERE category and city match AND status ACTIVE (own projection)
     loop each matching professional (+ the customer)
-        Notif->>PG: INSERT notifications row
-        Notif->>PG: check notification_preferences (event_type, channel)
+        Notif->>NPG: INSERT notifications row
+        Notif->>NPG: check notification_preferences (event_type, channel)
         Notif->>FCM: push (if enabled)
-        Notif->>SMTP: email (if enabled)
+        Notif->>SMTP: email to recipients.email (if enabled)
     end
 ```
 
 **Notes**
 - The two outbox rows commit atomically with the status change — a broker outage delays delivery, never drops it.
 - `search.order_reindex` and `order.published` are **separate events on separate queues** with separate consumers ([9 §3](9%20-%20Event%20Catalog.md)). The indexer ignores `order.published`; Notification Service never sees `search.*`.
-- Matching is exact category + exact city (flat category list, city-only match — [4 § Location and Categories](4%20-%20Business%20logic.md)).
+- Matching is exact category + exact city (flat category list, city-only match — [4 § Location and Categories](4%20-%20Business%20logic.md)). It runs on the **recipient projection** of Notification Service (`recipients`, `recipient_categories`, `recipient_cities`), which is fed by `projection.recipient_changed` (Auth) and `projection.professional_matching_changed` (Core) — a database per service rules out reading Core's tables ([9 § D11](9%20-%20Event%20Catalog.md)). The projection is eventually consistent: a professional who changed category a moment ago may miss this notification.
 - Consumer is idempotent: a redelivered `order.published` hits the `processed_events` PK and is dropped before any duplicate push.
-
 
 ### B2. Professional submits a response
 ---
@@ -341,7 +347,7 @@ sequenceDiagram
     participant MQ as RabbitMQ
     participant Notif as Notification Service
 
-    P->>Core: POST /orders/{id}/responses {quote_price, message}
+    P->>Core: POST /orders/{id}/bids {quote_price, message}
     Core->>Core: authz — role PROFESSIONAL, profile_status ACTIVE, email verified
     alt profile INCOMPLETE
         Core-->>P: 409 PROFILE_INCOMPLETE
@@ -358,21 +364,21 @@ sequenceDiagram
             Core->>PG: SELECT responses WHERE order_id=? AND professional_id=?
             alt first submit
                 Core->>PG: INSERT responses
-                Core->>PG: INSERT outbox (response.created)
+                Core->>PG: INSERT outbox (bid.created)
             else editing existing
                 Core->>PG: UPDATE responses SET quote_price, message, updated_at
-                Core->>PG: INSERT outbox (response.edited)
+                Core->>PG: INSERT outbox (bid.edited)
             end
             Core->>PG: COMMIT
-            Core-->>P: 201 / 200 OrderResponseDto
+            Core-->>P: 201 / 200 BidResponse
         end
     end
 
-    Core->>MQ: publish response.created OR response.edited (via outbox)
+    Core->>MQ: publish bid.created OR bid.edited (via outbox)
     MQ->>Notif: orders.notifications
-    alt response.created
+    alt bid.created
         Notif->>Notif: notify customer — push + email + in-app
-    else response.edited
+    else bid.edited
         Notif->>Notif: notify customer — in-app only (D1 decision)
     end
 ```
@@ -467,7 +473,7 @@ sequenceDiagram
     Core->>Core: authz + email verified
     opt text is present
         Core->>Mod: POST /moderation/check-text {text, type: review} (internal, <200ms)
-        Mod-->>Core: ModerationCheckResultDto {approved}
+        Mod-->>Core: ModerationCheckResultResponse {approved}
         opt not approved
             Core-->>C: 400 VALIDATION_ERROR (content)
         end
@@ -484,7 +490,7 @@ sequenceDiagram
     Core->>PG: INSERT outbox (search.professional_reindex, reason=rating_recalc)
     Core->>PG: COMMIT
     Core->>Redis: DEL v1:profile:pro:{reviewee_id}
-    Core-->>C: 201 / 200 ReviewDto
+    Core-->>C: 201 / 200 ReviewResponse
 
     Core->>MQ: publish review.posted + search.professional_reindex (via outbox)
     MQ->>Idx: search.index
@@ -592,8 +598,11 @@ sequenceDiagram
     actor RP as Reporter
     actor M as Moderator
     participant Core as Core API
-    participant PG as PostgreSQL
+    participant PG as core_db
     participant MQ as RabbitMQ
+    participant Auth as Auth Service
+    participant APG as auth_db
+    participant Redis
     participant Idx as SearchIndexConsumer
     participant ES as Elasticsearch
     participant Notif as Notification Service
@@ -604,7 +613,7 @@ sequenceDiagram
         Core-->>RP: 409 DUPLICATE_REPORT
     else ok
         Core->>PG: INSERT reports (status=submitted) + INSERT outbox (report.created)
-        Core-->>RP: 201 ReportDto
+        Core-->>RP: 201 ReportResponse
     end
     Core->>MQ: publish report.created (via outbox)
     MQ->>Notif: reports.notifications
@@ -613,34 +622,38 @@ sequenceDiagram
     Note over M,Core: later — moderator works the shared queue
     M->>Core: GET /reports?status=submitted
     M->>Core: POST /reports/{id}/decision {decision: banned, notes}
-    Core->>PG: reported user's status must be ACTIVE (not PENDING_VERIFICATION)
+    Core->>Auth: GET /internal/users/{id} (service-to-service) — status must be ACTIVE (not PENDING_VERIFICATION)
     alt target not verified
         Core-->>M: 409 MODERATION_TARGET_NOT_VERIFIED
     else
         Core->>PG: BEGIN
-        Core->>PG: UPDATE users SET status=BANNED
         Core->>PG: UPDATE reports SET status=resolved, decision=banned
+        Core->>PG: (if professional) profile_status=HIDDEN
         Core->>PG: (if customer) for each ACTIVE order: status=CLOSED, closed_reason=ACCOUNT_ACTION
         Core->>PG: INSERT outbox: moderation.banned
         Core->>PG: INSERT outbox: report.resolved
         Core->>PG: INSERT outbox: search.professional_reindex (hide)  — and/or one search.order_reindex per closed order
+        Core->>PG: INSERT outbox: projection.professional_matching_changed (HIDDEN)
         Core->>PG: COMMIT
-        Core->>Redis: SET v1:denylist:{banned_user_id} EX 900 + revoke refresh tokens
-        Core-->>M: 200 ReportDto
+        Core-->>M: 200 ReportResponse
     end
 
     Core->>MQ: publish the batch (via outbox)
+    MQ->>Auth: auth.account — moderation.banned
+    Auth->>APG: BEGIN, UPDATE users SET status=BANNED, INSERT processed_events + outbox (projection.recipient_changed), COMMIT
+    Auth->>Redis: SET v1:denylist:{banned_user_id} EX 900 + revoke refresh tokens
     MQ->>Idx: search.index — drop professional doc / drop closed-order docs
     Idx->>ES: delete / update documents
-    MQ->>Notif: reports.notifications
+    MQ->>Notif: reports.notifications + recipients.projection
     Notif->>Notif: notify banned user (reason + appeal window)
     Notif->>Notif: notify reporter (outcome)
     Notif->>Notif: notify order responders (account closed)
 ```
 
 **Notes**
-- All state changes + every outbox row are **one transaction**. The denylist `SET` + refresh-token revocation happen right after commit so the banned user is logged out within seconds.
-- Suspension is the same shape with `status=SUSPENDED` + `suspension_end_date`; a scheduled job (or lazy check at next login) flips it back to `ACTIVE` and emits a reinstatement reindex.
+- `users` lives in `auth_db`: Core **never** updates `users.status`. Core's transaction covers only its own data (report, profile visibility, orders, outbox); Auth applies the status when it consumes `moderation.banned`, which takes seconds, not milliseconds. Until then the old access token (15 min) still works; the denylist entry written by Auth after the status change logs the banned user out. No transaction spans the two databases, and the two outbox rows of Auth and Core are independent.
+- The status check before the decision is a read through Auth's internal API (a service may read another service's data through its API, [3 § PostgreSQL](3%20-%20System%20Design.md)). Between the check and the consumption of the event the status can change (for example, the user starts the deletion); Auth ignores a `moderation.banned` for an account that is already `DELETED`.
+- Suspension is the same shape with `status=SUSPENDED` + `suspension_end_date` (in Auth's data); a scheduled job in Auth (or a lazy check at next login) flips it back to `ACTIVE`, emits `projection.recipient_changed` and Core re-shows the profile through `account.reactivated`-style reinstatement.
 - Ban appeal: `POST /ban-appeals` within 30 days → reviewed by a **different** moderator (`SAME_MODERATOR_REVIEW` guard), one appeal only.
 
 
@@ -652,8 +665,9 @@ sequenceDiagram
     autonumber
     actor U as Client
     participant Core as Core API
+    participant PG as core_db
     participant Auth as Auth Service
-    participant PG as PostgreSQL
+    participant APG as auth_db
     participant Redis
     participant MQ as RabbitMQ
     participant Idx as SearchIndexConsumer
@@ -661,44 +675,47 @@ sequenceDiagram
     participant Notif as Notification Service
 
     U->>Core: DELETE /users/me  (request account deletion)
-    Core->>PG: guard — no active ban, no open report against the user
+    Core->>PG: guard — no open report against the user; the token claim account_status must be ACTIVE (no ban/suspension)
     alt blocked
         Core-->>U: 409 ACCOUNT_DELETION_BLOCKED (resolve open items first)
     else ok
         Core->>PG: BEGIN
-        Core->>PG: UPDATE users SET status=DELETED, deleted_at=now(), grace_ends_at=now()+30d
-        Core->>PG: scrub PII (name -> "Deleted user", email nulled/hashed, phone/bio cleared)
-        Core->>PG: hide professional profile
+        Core->>PG: scrub PII of the profile (name -> "Deleted user", phone/bio cleared), profile_status=HIDDEN
         Core->>PG: close all ACTIVE orders (ACCOUNT_ACTION)
-        Core->>PG: INSERT outbox: account.deletion_requested + search.professional_reindex + search.order_reindex(s)
+        Core->>PG: INSERT outbox: account.deletion_requested + search.professional_reindex + search.order_reindex(s) + projection.professional_matching_changed
         Core->>PG: COMMIT
-        Core->>Redis: SET v1:denylist:{user_id} EX 900 + revoke refresh tokens
         Core-->>U: 204
     end
     Core->>MQ: publish (via outbox)
+    MQ->>Auth: auth.account — account.deletion_requested
+    Auth->>APG: BEGIN, UPDATE users SET status=DELETED, deleted_at=now(), grace_ends_at=now()+30d, email nulled/hashed, INSERT outbox (projection.recipient_changed), COMMIT
+    Auth->>Redis: SET v1:denylist:{user_id} EX 900 + revoke refresh tokens
     MQ->>Idx: drop documents from ES
-    MQ->>Notif: notify user — "30 days to reactivate by logging in"
+    MQ->>Notif: notify user — "30 days to reactivate by logging in" (sent before the email is scrubbed from the projection, from the event)
 
     alt user logs in within 30 days
         U->>Auth: POST /auth/login
-        Auth->>PG: status DELETED + within grace -> UPDATE status=ACTIVE
-        Auth->>PG: INSERT outbox (account.reactivated)
+        Auth->>APG: status DELETED + within grace -> UPDATE status=ACTIVE
+        Auth->>APG: INSERT outbox (account.reactivated + projection.recipient_changed)
         Auth-->>U: 200 tokens
-        Note over MQ,Idx: account.reactivated -> re-index profile if it was ACTIVE
+        Auth->>MQ: publish account.reactivated
+        MQ->>Core: core.account — un-hide the profile, INSERT outbox (search.professional_reindex, projection.professional_matching_changed)
+        Note over MQ,Idx: re-index the profile if it was ACTIVE
     else grace window elapses
-        Note over Core: scheduled job scans users WHERE status=DELETED AND grace_ends_at < now()
-        Core->>PG: finalize — keep the row (no orphans), data already scrubbed
-        Core->>PG: INSERT outbox (account.deletion_finalized)
-        Core->>MQ: publish account.deletion_finalized
+        Note over Auth: scheduled job in Auth scans users WHERE status=DELETED AND grace_ends_at < now()
+        Auth->>APG: finalize — keep the row (no orphans), data already scrubbed
+        Auth->>APG: INSERT outbox (account.deletion_finalized)
+        Auth->>MQ: publish account.deletion_finalized
         MQ->>Idx: hard-purge ES document
         MQ->>Notif: final "account permanently deleted" email
     end
 ```
 
 **Notes**
-- Soft delete — the DB row is **kept** and anonymized so no order/response/review/message is ever orphaned ([4 § Concurrency & Edge Cases](4%20-%20Business%20logic.md)). Reviews the user *wrote* stay, anonymized.
-- Reactivation is just "log in during the grace window" — no separate endpoint.
-- PII scrub happens **at request time**, not at finalize; finalize is mostly the ES purge + the final notification.
+- Soft delete — the rows are **kept** and anonymized so no order/response/review/message is ever orphaned ([4 § Concurrency & Edge Cases](4%20-%20Business%20logic.md)). Reviews the user *wrote* stay, anonymized.
+- The request starts in Core (the profile, the orders and the reports are Core's data) and finishes in Auth (`users` is Auth's): two local transactions joined by `account.deletion_requested`, no distributed transaction. For a short time the profile is already hidden while the login still works; the deletion is complete when Auth has consumed the event.
+- Reactivation is just "log in during the grace window" — no separate endpoint. Auth owns the status and the scheduler of the grace window; Core un-hides the profile when it consumes `account.reactivated`.
+- PII scrub of the profile happens **at request time** in Core, the scrub of the email in Auth right after; finalize is mostly the ES purge + the final notification.
 
 
 ## Changelog
@@ -706,6 +723,9 @@ sequenceDiagram
 
 | Version | Date | Change |
 |---|---|---|
+| 1.6 | 2026-11-27 | **B1, E1 and E2 without cross-service SQL** (the open item of roadmap D-1.1; database per service): B1 matches professionals on the recipient projection of Notification Service (decision D11 of [9](9%20-%20Event%20Catalog.md)); E1 and E2 no longer let Core update `users` — Core applies its own data and publishes, Auth applies `users.status` when it consumes `moderation.*` / `account.deletion_requested`; E2's grace-window job and `account.deletion_finalized` move to Auth, `account.reactivated` un-hides the profile in Core. The participants `PG` are now `core_db`, `auth_db` and `notification_db`. |
+| 1.5 | 2026-11-04 | **Naming:** `POST /orders/{id}/bids`, events `bid.created` / `bid.edited`, DTOs named by direction (`BidResponse`, `OrderResponse`, ...), to match the code. |
+| 1.4 | 2026-10-31 | **D-1.5:** A5 rewritten: the role is chosen before the provider redirect (signed `state`), identities live in `linked_identities`, the account and its profile are created together, no `temp_token` or `POST /auth/role`. |
 | 1.3 | 2026-10-28 | **Naming:** *conversation* → *chat*; `PATCH /orders/{id}` replaces `/publish`; `DELETE /users/me`; DTO names `OrderDto` and `OrderResponseDto`. |
 | 1.2 | 2026-10-27 | **D-1.4:** `closed_reason` value `account_action` → `ACCOUNT_ACTION`. |
 | 1.1 | 2026-09-10 | Standardised to the shared doc format. Account-deletion guard now returns `409 ACCOUNT_DELETION_BLOCKED` (was bare `409 CONFLICT`), matching [8 - API Specification.md](8%20-%20API%20Specification.md). Token-table inserts renamed to `email_verification_tokens` / `password_reset_tokens` to match [6 - Database Schema.md](6%20-%20Database%20Schema.md). |
